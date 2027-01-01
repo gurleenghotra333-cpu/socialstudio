@@ -2,10 +2,10 @@
 'use strict';
 const SS_GUEST_KEY='socialstudio-v1',SS_MAX_SYNC=3_500_000;
 const SS_SYNC_KEYS=['brands','activeBrand','posts','metrics','campaigns','feed','marketingLeads','marketingPlans','socialProfiles'];
-const cloud={client:null,user:null,mode:'login',available:false,busy:false,ready:false,revision:0,dirty:false,conflict:false,conflictRow:null,writing:false,timer:null,version:0,status:'Guest workspace',detail:'Your work is stored on this device.',notice:'',recovery:false,booted:false,setupText:'Cloud accounts have not been connected by the site owner yet. You can still use the guest workspace.'};
+const cloud={client:null,user:null,googleStatus:'checking',googleCheck:null,mode:'login',available:false,busy:false,ready:false,revision:0,dirty:false,conflict:false,conflictRow:null,writing:false,timer:null,version:0,status:'Guest workspace',detail:'Your work is stored on this device.',notice:'',recovery:false,booted:false,setupText:'Cloud accounts have not been connected by the site owner yet. You can still use the guest workspace.'};
 const cloudEl=id=>document.getElementById(id);
 const cloudPilot=()=>window.SOCIALSTUDIO_CLOUD?.pilotMode===true;
-const cloudPilotNotice=()=>cloudPilot()?'Cloud accounts are in limited testing. Verification and reset emails currently work only for eligible Supabase project-team addresses. Everyone else can continue as a guest.':'';
+const cloudPilotNotice=()=>cloudPilot()?'Email-and-password accounts are in limited testing: verification and reset emails work only for eligible project-team addresses. Use Google sign-in when available, or continue as a guest.':'';
 function cloudRead(key,fallback=null){try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}}
 function cloudWrite(key,value){try{localStorage.setItem(key,JSON.stringify(value));return true}catch{return false}}
 function cloudMetaKey(){return storageKey+':cloud-meta'}
@@ -66,7 +66,48 @@ function cloudPaint(){
   }
   const usable=cloud.available&&!cloud.busy;
   for(const id of ['cloudEmail','cloudPassword','cloudAuthSubmit','cloudConsent'])if(cloudEl(id))cloudEl(id).disabled=!usable;
+  cloudPaintGoogle();
   if(cloudEl('cloudAuthSubmit'))cloudEl('cloudAuthSubmit').textContent=cloud.busy?'Please wait…':({login:'Log in',signup:'Create account',reset:'Send reset link',recovery:'Update password'}[cloud.mode]||'Log in');
+}
+function cloudPaintGoogle(){
+  const panel=cloudEl('cloudGoogleRegion'),button=cloudEl('cloudGoogleButton'),consent=cloudEl('cloudGoogleConsent'),row=cloudEl('cloudGoogleConsentRow'),status=cloudEl('cloudGoogleStatus');
+  if(!panel||!button||!consent||!row||!status)return;
+  panel.hidden=cloud.recovery||!['login','signup'].includes(cloud.mode)||!!cloud.user;
+  const enabled=cloud.available&&cloud.googleStatus==='enabled';
+  row.hidden=!enabled;consent.disabled=!enabled||cloud.busy;
+  button.disabled=!enabled||cloud.busy||!consent.checked;
+  button.textContent=cloud.busy?'Please wait…':'Continue with Google';
+  status.textContent=enabled?'Use your Google identity to sign in or create an account. No access to Gmail, Drive or social feeds.':cloud.googleStatus==='checking'?'Checking Google sign-in availability…':cloud.googleStatus==='unavailable'?'Google sign-in availability could not be checked. Reopen this window to retry.':'Google sign-in is not enabled yet. Guest access is available.';
+}
+async function cloudCheckGoogle(){
+  if(cloud.googleCheck)return cloud.googleCheck;
+  const cfg=cloudConfig();if(!cfg||!cloud.available){cloud.googleStatus='unavailable';cloudPaintGoogle();return}
+  cloud.googleStatus='checking';cloudPaintGoogle();
+  cloud.googleCheck=(async()=>{
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6000);
+    try{
+      const response=await fetch(cfg.url+'/auth/v1/settings',{headers:{apikey:cfg.key},cache:'no-store',signal:controller.signal});
+      if(!response.ok)throw Error('Provider availability unavailable');
+      const settings=await response.json();
+      cloud.googleStatus=settings?.external?.google===true?'enabled':'disabled';
+    }catch{cloud.googleStatus='unavailable'}
+    finally{clearTimeout(timer);cloud.googleCheck=null;cloudPaintGoogle()}
+  })();
+  return cloud.googleCheck;
+}
+async function cloudGoogleStart(){
+  if(!cloud.available||!cloud.client||cloud.googleStatus!=='enabled'||cloud.busy)return;
+  if(!cloudEl('cloudGoogleConsent').checked){cloudMessage('Please confirm your private workspace storage preference.',true);return}
+  cloud.busy=true;cloudPaint();cloudMessage('Opening Google sign-in…');
+  try{
+    try{sessionStorage.setItem('socialstudio-google-flow','1')}catch{}
+    const {data,error}=await cloud.client.auth.signInWithOAuth({provider:'google',options:{redirectTo:cloudRedirect(),scopes:'openid email profile',queryParams:{prompt:'select_account'}}});
+    if(error||!data?.url)throw error||Error('Sign-in URL unavailable');
+    // The browser client redirects to the configured provider; no Google tokens or secrets are requested here.
+  }catch{
+    try{sessionStorage.removeItem('socialstudio-google-flow')}catch{}
+    cloud.busy=false;cloudPaint();cloudMessage('Google sign-in could not start. Check your connection or try guest mode.',true);
+  }
 }
 function cloudMode(mode){
   if(!['login','signup','reset','recovery'].includes(mode))return;
@@ -85,13 +126,13 @@ function cloudMode(mode){
 }
 function openCloudAccount(){
   if(cloud.recovery)cloudMode('recovery');else if(!cloud.user)cloudMode('login');else{cloudMessage('');cloudPaint()}
-  if(!cloudEl('cloudAccountDialog').open)cloudEl('cloudAccountDialog').showModal();
+  if(!cloudEl('cloudAccountDialog').open){cloudEl('cloudAccountDialog').showModal();if(!cloud.user&&!cloud.recovery){cloudEl('cloudGoogleConsent').checked=false;cloudCheckGoogle();}}
 }
 function closeCloudAccount(){
   if(cloud.busy)return;
   if(cloud.recovery){cloudMessage('Complete the password reset, or close this tab and use the recovery link again.');return}
   const d=cloudEl('cloudAccountDialog');if(d?.open)d.close();
-  cloudEl('cloudPassword').value='';
+  cloudEl('cloudPassword').value='';cloudEl('cloudGoogleConsent').checked=false;cloudPaintGoogle();
 }
 function cloudRedirect(){
   // Use the site's directory URL, never an untrusted redirect supplied by a visitor.
@@ -254,6 +295,8 @@ function cloudRenderApp(){
 async function cloudBootstrap(){
   const cfg=cloudConfig();if(!cfg){cloudRenderApp();return}
   cloudEl('studioWorkspace').hidden=true;cloudEl('studioWelcome').hidden=true;cloudEl('cloudBoot').hidden=false;
+  let googleReturn=false;try{googleReturn=sessionStorage.getItem('socialstudio-google-flow')==='1'}catch{}
+  let googleReturnFailed=false;
   try{
     const rawHash=new URLSearchParams(location.hash.slice(1));const isRecovery=rawHash.get('type')==='recovery';
     const sdk=await cloudLoadSDK();
@@ -264,14 +307,28 @@ async function cloudBootstrap(){
       if(event==='SIGNED_OUT'&&cloud.user&&cloud.booted&&!cloud.busy)setTimeout(()=>location.reload(),0);
     });
     const {data,error}=await cloud.client.auth.getSession();if(error)throw error;
+    if(googleReturn&&!data?.session)googleReturnFailed=true;
     if(data?.session){
       const result=await cloud.client.auth.getUser();
       if(result.error||!result.data?.user){cloud.setupText='The current session could not be verified. Please log in again when connected.';cloud.available=true}
       else{cloud.recovery=cloud.recovery||isRecovery;await cloudAttachUser(result.data.user)}
     }
-  }catch{cloud.setupText='The account service could not be reached. Guest mode is available; try again after reconnecting.';cloud.available=false}
-  finally{cloudRenderApp()}
+  }catch{cloud.setupText='The account service could not be reached. Guest mode is available; try again after reconnecting.';cloud.available=false;googleReturnFailed=googleReturn}
+  finally{
+    if(googleReturn){try{sessionStorage.removeItem('socialstudio-google-flow')}catch{};if(googleReturnFailed){const clean=new URL(location.href);clean.searchParams.delete('error');clean.searchParams.delete('error_code');clean.searchParams.delete('error_description');clean.searchParams.delete('code');clean.hash='';history.replaceState(null,'',clean.href)}}
+    cloudRenderApp();
+    if(googleReturnFailed){openCloudAccount();cloudMessage('Google sign-in did not complete. You can try again or continue as a guest.',true)}
+  }
 }
 window.addEventListener('online',()=>{if(cloud.user&&cloud.dirty&&cloud.ready&&!cloud.conflict)cloudSyncNow(false)});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&cloud.user&&cloud.dirty&&cloud.ready&&!cloud.conflict)cloudSyncNow(false)});
+function cloudEnsureGoogleMarkup(){
+  if(cloudEl('cloudGoogleRegion'))return;
+  const form=cloudEl('cloudAuthForm');
+  if(!form)return;
+  const style=document.createElement('style');style.textContent='.cloud-google-region{margin:0 0 14px}.cloud-google-button{width:100%;background:white;border-color:#cfbda3;min-height:45px}.cloud-google-status{font-size:13px;color:#75624b;line-height:1.4;margin:8px 0 10px}.cloud-google-separator{display:flex;align-items:center;gap:9px;color:#887969;font-size:12px;margin:15px 0 6px}.cloud-google-separator:before,.cloud-google-separator:after{content:"";flex:1;height:1px;background:#e5d8c9}.cloud-google-region[hidden],#cloudGoogleConsentRow[hidden]{display:none!important}';document.head.appendChild(style);
+  form.insertAdjacentHTML('beforebegin','<div id="cloudGoogleRegion" class="cloud-google-region" aria-label="Google sign-in">\n    <button type="button" class="cloud-secondary cloud-google-button" id="cloudGoogleButton" disabled onclick="cloudGoogleStart()">Continue with Google</button>\n    <p id="cloudGoogleStatus" class="cloud-google-status" role="status" aria-live="polite">Checking Google sign-in availability…</p>\n    <div id="cloudGoogleConsentRow" class="cloud-consent" hidden><input type="checkbox" id="cloudGoogleConsent"><label for="cloudGoogleConsent">Save my workspace and resized photo previews to my private cloud account. Chats, original images and videos stay on this device.</label></div>\n    <div class="cloud-google-separator">Email &amp; password</div>\n  </div>');
+}
+cloudEnsureGoogleMarkup();
+cloudEl('cloudGoogleConsent')?.addEventListener('change',cloudPaintGoogle);
 cloudEl('cloudAccountDialog').addEventListener('cancel',event=>{if(cloud.recovery||cloud.busy)event.preventDefault();else cloudEl('cloudPassword').value=''});
